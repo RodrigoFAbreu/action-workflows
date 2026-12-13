@@ -1,0 +1,71 @@
+name: Publish image version tag
+on:
+  workflow_call:
+    inputs:
+      image:
+        type: string
+        required: true
+      source:
+        description: Verified candidate image reference with its manifest digest
+        type: string
+        required: true
+      version:
+        description: Plain version without a leading v, for example 1.2.3
+        type: string
+        required: true
+permissions:
+  contents: read
+  packages: write
+jobs:
+  publish:
+    name: Publish immutable version tag
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check inputs
+        env:
+          IMAGE: ${{ inputs.image }}
+          SOURCE: ${{ inputs.source }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          image = os.environ['IMAGE']
+          if not re.fullmatch(r'ghcr\.io/[a-z0-9._/-]+', image):
+              raise SystemExit('Expected a GHCR image repository')
+          if not re.fullmatch(re.escape(image) + r'@sha256:[a-f0-9]{64}', os.environ['SOURCE']):
+              raise SystemExit('Source must be a digest from the same repository')
+          if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', os.environ['VERSION']):
+              raise SystemExit('Version must be plain X.Y.Z')
+          PY
+      - uses: docker/setup-buildx-action@v3
+      - name: Publish the version tag
+        env:
+          TOKEN: ${{ github.token }}
+          IMAGE: ${{ inputs.image }}
+          SOURCE: ${{ inputs.source }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          printf '%s' "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null' EXIT
+          digest=${SOURCE#*@}
+          if out=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' 2>&1); then
+            existing=$(jq --raw-output .digest <<< "$out")
+            if [ "$existing" = "$digest" ]; then
+              echo "$IMAGE:$VERSION is already published ($digest)."
+              exit 0
+            fi
+            echo "::error::$IMAGE:$VERSION already exists with another digest ($existing); published versions are immutable."
+            exit 1
+          fi
+          case "$out" in
+            *"not found"*|*"manifest unknown"*|*MANIFEST_UNKNOWN*) ;;
+            *) echo "::error::Could not verify that $IMAGE:$VERSION is unused."; echo "$out" >&2; exit 1 ;;
+          esac
+          docker buildx imagetools create --prefer-index=false --tag "$IMAGE:$VERSION" "$SOURCE"
+          published=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq --raw-output .digest)
+          if [ "$published" != "$digest" ]; then
+            echo "::error::$IMAGE:$VERSION should be $digest but is $published."
+            exit 1
+          fi
+          echo "$IMAGE:$VERSION ($digest)" >> "$GITHUB_STEP_SUMMARY"
